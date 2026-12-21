@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "m365-copilot-proxy"
+version = "0.1.0"
+description = "Python port of cramt/m365-copilot-proxy: OpenAI/Anthropic API over M365 Copilot"
+requires-python = ">=3.10"
+dependencies = ["aiohttp>=3.9", "msal>=1.28"]
+
+[project.optional-dependencies]
+browser = ["playwright>=1.45"]
+
+[project.scripts]
+m365-proxy = "m365_proxy.__main__:main"
+
+[tool.setuptools]
+packages = ["m365_proxy"]
