@@ -79,7 +79,8 @@ async def get_or_create_agent() -> str | None:
         bap = await auth.get_token(["https://api.bap.microsoft.com/.default"])
         pp = await auth.get_token(["https://api.powerplatform.com/.default"])
         headers = {"Authorization": f"Bearer {pp}", "x-ms-user-agent": "PVA-Portal/1.0.0 (Web; ReactNative: false)"}
-        async with aiohttp.ClientSession(raise_for_status=True) as http:
+        # ssl=False: corporate TLS interception breaks cert verification.
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False), raise_for_status=True) as http:
             url = ("https://api.bap.microsoft.com/providers/Microsoft.BusinessAppPlatform/environments/"
                    "~default?api-version=2023-06-01")
             async with http.get(url, headers={"Authorization": f"Bearer {bap}"}) as r:

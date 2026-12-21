@@ -1,3 +1,4 @@
 .DS_Store
 codedb.snapshot
 __pycache__/
+.venv/

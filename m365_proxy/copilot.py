@@ -1,17 +1,15 @@
 """SignalR-over-WebSocket client for M365 Copilot's ChatHub."""
-import json
 import logging
 import os
 import uuid
-from datetime import datetime, timezone
 from urllib.parse import urlencode
 
 import aiohttp
 
 from . import auth, models
+from .session import COMPLETION, CopilotError, INVOCATION, STREAM_ITEM, run_turn
 
 log = logging.getLogger("copilot")
-RS = "\x1e"
 
 VARIANTS = ",".join("""EnableMcpServerWidgets feature.EnableMcpServerWidgets feature.EnableLuForChatCIQ
 feature.enableChatCIQPlugin EnableRequestPlugins feature.EnableSensitivityLabels EnableUnsupportedUrlDetector
@@ -28,12 +26,6 @@ EndOfRequest ReferencesListComplete GeneratedCode""".split()
 
 CODE_INTERPRETER = """cwc_code_interpreter cwc_code_interpreter_amsfix cwc_code_interpreter_citation_fix
 code_interpreter_interactive_charts code_interpreter_matplotlib_patching""".split()
-
-
-class CopilotError(Exception):
-    def __init__(self, message: str, status: int = 502):
-        super().__init__(message)
-        self.status = status
 
 
 class TextComposer:
@@ -123,68 +115,45 @@ class Conversation:
         }
         timeout = float(os.getenv("M365_IDLE_TIMEOUT", "180"))
         composer, thoughts, last = TextComposer(), {}, ""
+        chat_frame = {"arguments": [self._args(text, request_id, effort)],
+                      "invocationId": "0", "target": "chat", "type": INVOCATION}
         try:
-            async with aiohttp.ClientSession() as http:
+            # ssl=False: corporate TLS interception breaks cert verification.
+            async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=False)) as http:
                 async with http.ws_connect(self._url(token, request_id), headers=headers, max_msg_size=0) as ws:
-                    await ws.send_str(json.dumps({"protocol": "json", "version": 1}) + RS)
-                    sent = False
-                    while True:
-                        msg = await ws.receive(timeout=timeout)
-                        if msg.type != aiohttp.WSMsgType.TEXT:
-                            raise CopilotError("Copilot closed the connection mid-turn")
-                        for raw in filter(None, msg.data.split(RS)):
-                            frame = json.loads(raw)
-                            if not sent:
-                                if frame.get("error"):
-                                    raise CopilotError(f"Handshake error: {frame['error']}")
-                                chat = {"arguments": [self._args(text, request_id, effort)],
-                                        "invocationId": "0", "target": "chat", "type": 4}
-                                now = datetime.now(timezone.utc).isoformat()
-                                stamps = dict.fromkeys(("ConnectionStart", "UserInputStart",
-                                                        "ConnectionEstablished", "UserInputSubmit"), now)
-                                metrics = {"arguments": [{"Timestamps": stamps}], "target": "Metrics", "type": 1}
-                                await ws.send_str(json.dumps(chat) + RS + json.dumps(metrics) + RS)
-                                sent = True
-                                continue
-                            kind = frame.get("type")
-                            if kind == 6:
-                                await ws.send_str(json.dumps({"type": 6}) + RS)
-                            elif kind in (3, 7):
-                                if frame.get("error"):
-                                    raise CopilotError(f"Server error: {frame['error']}")
-                                self._done(composer)
-                                return
-                            elif kind == 1 and frame.get("target") == "update":
-                                for arg in frame.get("arguments", []):
-                                    for thought in self._update(arg, composer, thoughts):
-                                        yield "reasoning", thought
-                                if composer.text != last:
-                                    last = composer.text
-                                    yield "text", last
-                            elif kind == 2:
-                                item = frame.get("item") or {}
-                                result = item.get("result") or {}
-                                if result.get("value") == "Throttled":
-                                    raise CopilotError("M365 Copilot throttled this request", 429)
+                    async for frame in run_turn(ws, chat_frame, timeout):
+                        kind = frame.get("type")
+                        if kind == STREAM_ITEM:
+                            for arg in frame.get("arguments", []):
+                                for thought in self._update(arg, composer, thoughts):
+                                    yield "reasoning", thought
+                            if composer.text != last:
+                                last = composer.text
+                                yield "text", last
+                        elif kind == COMPLETION:
+                            item = frame.get("item") or {}
+                            result = item.get("result") or {}
+                            if result.get("value") == "Throttled":
+                                raise CopilotError("M365 Copilot throttled this request", 429)
+                            for m in item.get("messages", []):
+                                if m.get("messageType") == "Disengaged":
+                                    raise CopilotError("M365 Copilot disengaged (content filter)", 400)
+                            if not composer.text:
+                                # Fall back to the final item when nothing streamed.
                                 for m in item.get("messages", []):
-                                    if m.get("messageType") == "Disengaged":
-                                        raise CopilotError("M365 Copilot disengaged (content filter)", 400)
-                                if not composer.text:
-                                    # Fall back to the final item when nothing streamed.
-                                    for m in item.get("messages", []):
-                                        if m.get("author") == "bot" and not m.get("messageType") and m.get("text"):
-                                            composer.snapshot(m.get("messageId", ""), m["text"])
-                                    if composer.text:
-                                        yield "text", composer.text
-                                    elif result.get("value") not in (None, "Success"):
-                                        raise CopilotError(result.get("message") or result["value"])
-                                self._done(composer)
-                                return
+                                    if m.get("author") == "bot" and not m.get("messageType") and m.get("text"):
+                                        composer.snapshot(m.get("messageId", ""), m["text"])
+                                if composer.text:
+                                    yield "text", composer.text
+                                elif result.get("value") not in (None, "Success"):
+                                    raise CopilotError(result.get("message") or result["value"])
+                            break
         except TimeoutError as e:
             raise CopilotError("Timed out waiting for Copilot", 504) from e
         except aiohttp.ClientError as e:
             # Don't echo the exception: the URL carries the access token.
             raise CopilotError(f"WebSocket failed: {type(e).__name__} {getattr(e, 'status', '')}") from None
+        self._done(composer)
 
     def _done(self, composer):
         if not composer.text:
